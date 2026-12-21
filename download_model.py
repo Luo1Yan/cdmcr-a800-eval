@@ -2,6 +2,10 @@
 # -*- coding: utf-8 -*-
 """
 Resilient Live Model Downloader & Shard-Integrity Verifier for A800-80GB Servers.
+Strictly scoped to the two flagship models:
+  - `Qwen3.5-27B`     (`Qwen/Qwen3.5-27B`)
+  - `gemma-4-31B-it`  (`google/gemma-4-31B-it`)
+
 Download fallback order (optimized for Mainland China & global servers alike):
   1. ModelScope (`modelscope.cn` high-speed domestic CDN, zero gated-repo token required)
   2. HuggingFace Mirror (`https://hf-mirror.com`)
@@ -13,19 +17,12 @@ import argparse
 import glob
 import json
 import os
-import sys
 from typing import Dict, List, Tuple
 
 
 MODEL_REGISTRY: Dict[str, Tuple[str, List[str]]] = {
-    "Qwen3.5-2B":       ("Qwen/Qwen3.5-2B",       ["Qwen/Qwen3.5-2B"]),
-    "Qwen3.5-4B":       ("Qwen/Qwen3.5-4B",       ["Qwen/Qwen3.5-4B"]),
-    "Qwen3.5-9B":       ("Qwen/Qwen3.5-9B",       ["Qwen/Qwen3.5-9B"]),
-    "Qwen3.5-27B":      ("Qwen/Qwen3.5-27B",      ["Qwen/Qwen3.5-27B"]),
-    "gemma-4-E2B-it":   ("google/gemma-4-E2B-it", ["google/gemma-4-E2B-it", "LLM-Research/gemma-4-E2B-it"]),
-    "gemma-4-E4B-it":   ("google/gemma-4-E4B-it", ["google/gemma-4-E4B-it", "LLM-Research/gemma-4-E4B-it"]),
-    "gemma-4-12B-it":   ("google/gemma-4-12B-it", ["google/gemma-4-12B-it", "LLM-Research/gemma-4-12B-it"]),
-    "gemma-4-31B-it":   ("google/gemma-4-31B-it", ["google/gemma-4-31B-it", "LLM-Research/gemma-4-31B-it"]),
+    "Qwen3.5-27B":    ("Qwen/Qwen3.5-27B",       ["Qwen/Qwen3.5-27B"]),
+    "gemma-4-31B-it": ("google/gemma-4-31B-it", ["google/gemma-4-31B-it", "LLM-Research/gemma-4-31B-it"]),
 }
 
 
@@ -139,13 +136,13 @@ def ensure_model_downloaded(model_key: str, models_root: str, hf_cache: str) -> 
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Download & verify Qwen3.5 / Gemma-4 weights on A800 servers")
-    ap.add_argument("--model_key", type=str, required=True, help="Single model key or comma-separated keys (or 'all8')")
+    ap = argparse.ArgumentParser(description="Download & verify Qwen3.5-27B and gemma-4-31B-it weights on A800 servers")
+    ap.add_argument("--model_key", type=str, default="all", help="'all', 'Qwen3.5-27B', 'gemma-4-31B-it', or comma-separated")
     ap.add_argument("--models_root", type=str, required=True)
     ap.add_argument("--hf_cache", type=str, required=True)
     args = ap.parse_args()
 
-    if args.model_key.strip().lower() == "all8":
+    if args.model_key.strip().lower() in ("all", "both", "27b_31b"):
         keys = list(MODEL_REGISTRY.keys())
     else:
         keys = [k.strip() for k in args.model_key.split(",") if k.strip()]
