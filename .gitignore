@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.claims/
+.load_sem_lock/
+models/
+hf_cache/
+tmp/
+cache/
+logs/
+results_*/
+*.tar.gz
+ckpt_*.json
+.work_comp_data/
