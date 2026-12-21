@@ -2,14 +2,14 @@
 # -*- coding: utf-8 -*-
 """
 Resilient Live Model Downloader & Shard-Integrity Verifier for A800-80GB Servers.
-Strictly scoped to the two flagship models:
+Strictly scoped to the two flagship models (verified open & un-gated on both ModelScope and HuggingFace):
   - `Qwen3.5-27B`     (`Qwen/Qwen3.5-27B`)
   - `gemma-4-31B-it`  (`google/gemma-4-31B-it`)
 
 Download fallback order (optimized for Mainland China & global servers alike):
-  1. ModelScope (`modelscope.cn` high-speed domestic CDN, zero gated-repo token required)
-  2. HuggingFace Mirror (`https://hf-mirror.com`)
-  3. HuggingFace Official Hub (`https://huggingface.co`)
+  1. ModelScope (`modelscope.cn` high-speed domestic CDN, zero token required)
+  2. HuggingFace Mirror (`https://hf-mirror.com`, zero token required)
+  3. HuggingFace Official Hub (`https://huggingface.co`, zero token required)
 Verifies `config.json`, tokenizer files, and every `.safetensors` shard in `model.safetensors.index.json`.
 """
 
@@ -22,7 +22,7 @@ from typing import Dict, List, Tuple
 
 MODEL_REGISTRY: Dict[str, Tuple[str, List[str]]] = {
     "Qwen3.5-27B":    ("Qwen/Qwen3.5-27B",       ["Qwen/Qwen3.5-27B"]),
-    "gemma-4-31B-it": ("google/gemma-4-31B-it", ["google/gemma-4-31B-it", "LLM-Research/gemma-4-31B-it"]),
+    "gemma-4-31B-it": ("google/gemma-4-31B-it", ["google/gemma-4-31B-it"]),
 }
 
 

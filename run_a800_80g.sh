@@ -2,26 +2,80 @@
 set -eo pipefail
 
 # ==============================================================================
-# One-Click Self-Bootstrapping Runner for `NVIDIA A800 80GB`
-# Strictly Scoped to Flagship `Qwen3.5-27B` & `gemma-4-31B-it` (`CDMCR_Full` ONLY)
+# One-Click Zero-to-Finish Runner for `NVIDIA A800 80GB`
+# Strictly Scoped to `Qwen3.5-27B` & `gemma-4-31B-it` (`CDMCR_Full` ONLY)
 #
-#   - Works in ANY directory after `git clone` (no hardcoded paths!).
-#   - Self-installs required Python packages (`transformers>=5.27.0`, `modelscope`,
-#     `flash-linear-attention` Triton kernels for fast Qwen3.5 GatedDeltaNet, etc.).
-#   - Live-downloads ONLY `Qwen3.5-27B` and `gemma-4-31B-it` on demand
-#     (`ModelScope` high-speed domestic CDN -> `hf-mirror.com` -> `huggingface.co`).
-#   - Automatically scales across 1 / 2 / 4+ x A800-80GB GPUs via atomic locks
-#     and staggered model-loading semaphores (64 GiB host RAM safe).
-#   - Checkpoint-resumable (`ckpt_CDMCR_Full.json`) and packs `cdmcr_a800_27b_31b_results.tar.gz`.
-#
-# Quick Usage:
-#   bash run_a800_80g.sh
+#   1. Auto-discovers the machine's CUDA PyTorch Python environment (even if
+#      `nohup` ran without `conda activate`) and installs any missing packages
+#      (`transformers>=5.27.0`, `modelscope`, `flash-linear-attention`, etc.,
+#      compatible with conda, venv, Ubuntu 24.04 PEP-668, and non-root users).
+#   2. Auto-detects the largest writable data disk (`/root/autodl-tmp`, `/hy-tmp`,
+#      `/workspace`, `/data`, etc.) if `$REPO_DIR` is on a small `<80 GB` system
+#      disk, preventing system-disk overflow when downloading 27B/31B weights.
+#   3. Live-downloads ONLY `Qwen3.5-27B` and `gemma-4-31B-it` (`ModelScope` ->
+#      `hf-mirror.com` -> `huggingface.co`, zero token needed), auto-cleans
+#      finished weights when disk < 140 GB, scales across 1 / 2 / 4 GPUs, and
+#      packs `cdmcr_a800_27b_31b_results.tar.gz` at completion.
 # ==============================================================================
 
 REPO_DIR="$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 cd "$REPO_DIR"
 
-WORK_ROOT="${WORK_ROOT:-$REPO_DIR}"
+# 1. Auto-discover best Python interpreter (prefer one that already has CUDA PyTorch!)
+PY_BIN="${PY_BIN:-}"
+if [ -z "$PY_BIN" ]; then
+  CAND_PYS=()
+  command -v python3 >/dev/null 2>&1 && CAND_PYS+=("$(command -v python3)")
+  command -v python  >/dev/null 2>&1 && CAND_PYS+=("$(command -v python)")
+  for P in \
+    /root/miniconda3/bin/python /opt/conda/bin/python "$HOME/miniconda3/bin/python" "$HOME/anaconda3/bin/python" \
+    /root/miniconda3/envs/*/bin/python /opt/conda/envs/*/bin/python "$HOME"/miniconda3/envs/*/bin/python /usr/bin/python3; do
+    [ -x "$P" ] && CAND_PYS+=("$P")
+  done
+  for P in "${CAND_PYS[@]}"; do
+    if "$P" -c "import torch; assert torch.cuda.is_available()" >/dev/null 2>&1; then
+      PY_BIN="$P"
+      break
+    fi
+  done
+  if [ -z "$PY_BIN" ] && [ "${#CAND_PYS[@]}" -gt 0 ]; then
+    PY_BIN="${CAND_PYS[0]}"
+  fi
+fi
+
+if [ -z "$PY_BIN" ] || [ ! -x "$(command -v "$PY_BIN" 2>/dev/null || echo "$PY_BIN")" ]; then
+  echo "[FATAL] No Python 3 interpreter found on this machine!" >&2
+  exit 2
+fi
+echo "[Init] Using Python interpreter: $PY_BIN"
+
+# 2. Auto-select largest writable disk for `models/` & `hf_cache/` if `$REPO_DIR` has < 85 GB free
+free_gb_of() {
+  df -BG "$1" 2>/dev/null | awk 'NR==2 {gsub("G","",$4); print int($4)}'
+}
+
+if [ -z "${WORK_ROOT:-}" ]; then
+  REPO_FREE=$(free_gb_of "$REPO_DIR")
+  if [ "${REPO_FREE:-0}" -ge 85 ]; then
+    WORK_ROOT="$REPO_DIR"
+  else
+    BEST_DIR="$REPO_DIR"
+    BEST_FREE="${REPO_FREE:-0}"
+    for D in /root/autodl-tmp /autodl-tmp /hy-tmp /featurize/data /workspace /data /mnt /tmp; do
+      if [ -d "$D" ] && [ -w "$D" ]; then
+        DF_G=$(free_gb_of "$D")
+        if [ "${DF_G:-0}" -gt "$BEST_FREE" ]; then
+          BEST_FREE="$DF_G"
+          BEST_DIR="$D"
+        fi
+      fi
+    done
+    WORK_ROOT="$BEST_DIR/cdmcr_a800_cache"
+    mkdir -p "$WORK_ROOT"
+    echo "[Disk] Repo disk has ${REPO_FREE}GB free (<85GB); routing model downloads/cache to $WORK_ROOT (${BEST_FREE}GB free)."
+  fi
+fi
+
 MODELS_DIR="${MODELS_DIR:-$WORK_ROOT/models}"
 HF_CACHE_DIR="${HF_CACHE_DIR:-$WORK_ROOT/hf_cache}"
 TMP_WORK="${TMP_WORK:-$WORK_ROOT/tmp}"
@@ -39,19 +93,7 @@ export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"
 
 mkdir -p "$MODELS_DIR" "$HF_HUB_CACHE" "$MODELSCOPE_CACHE" "$TMP_WORK" "$REPO_DIR/logs" "$REPO_DIR/.claims" "$REPO_DIR/.dl_locks"
 
-PY_BIN="${PY_BIN:-}"
-if [ -z "$PY_BIN" ]; then
-  if command -v python3 >/dev/null 2>&1; then
-    PY_BIN="python3"
-  elif command -v python >/dev/null 2>&1; then
-    PY_BIN="python"
-  else
-    echo "[FATAL] Neither python3 nor python found in PATH!" >&2
-    exit 2
-  fi
-fi
-
-echo "=== [1/4] Checking Python Environment ($PY_BIN) & Installing Dependencies ==="
+echo "=== [1/4] Checking Python Environment & Auto-Installing Dependencies ==="
 "$PY_BIN" - <<'PY_BOOT'
 import importlib.util
 import subprocess
@@ -62,17 +104,28 @@ def pip_install(pkgs, fatal=True):
         ["-i", "https://pypi.tuna.tsinghua.edu.cn/simple", "--trusted-host", "pypi.tuna.tsinghua.edu.cn"],
         [],
     ]
+    extra_flags_list = [
+        [],
+        ["--break-system-packages"],
+        ["--user", "--break-system-packages"],
+        ["--user"],
+    ]
     last_err = None
     for m in mirrors:
-        try:
-            subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "-U"] + m + pkgs)
-            return True
-        except Exception as e:
-            last_err = e
+        for ef in extra_flags_list:
+            try:
+                subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "-U"] + ef + m + pkgs)
+                return True
+            except Exception as e:
+                last_err = e
     if fatal:
         raise RuntimeError(f"pip install failed for {pkgs}: {last_err}")
     print(f"[WARN] Optional package install skipped ({pkgs}): {last_err}", flush=True)
     return False
+
+if importlib.util.find_spec("torch") is None:
+    print("[Env] PyTorch not found in selected Python; installing PyTorch...", flush=True)
+    pip_install(["torch"], fatal=True)
 
 need_core = []
 try:
@@ -129,7 +182,6 @@ fi
 mkdir -p "$REPO_DIR/.claims" "$REPO_DIR/.dl_locks"
 
 # Strictly 4 tasks: ONLY `Qwen3.5-27B` and `gemma-4-31B-it` (`CDMCR_Full` on `sci4750` + `comp9344_server`)
-# Grouped by model so 1-GPU sequential mode downloads 27B once -> finishes both suites -> cleans if low disk -> downloads 31B!
 ALL_TASKS=(
   "cdmcr_sci4750_qwen35_27b|sci4750|Qwen3.5-27B|36|results_sci4750_qwen35_27b"
   "cdmcr_comp9344_qwen35_27b|comp9344_server|Qwen3.5-27B|24|results_comp9344_qwen35_27b"
@@ -137,7 +189,8 @@ ALL_TASKS=(
   "cdmcr_comp9344_gemma4_31b_it|comp9344_server|gemma-4-31B-it|20|results_comp9344_gemma4_31b_it"
 )
 
-echo "=== [3/4] Launching A800-80GB 27B + 31B Evaluation | GPUs=$NUM_GPUS ==="
+WORK_FREE_GB=$(free_gb_of "$MODELS_DIR")
+echo "=== [3/4] Launching A800-80GB 27B + 31B Evaluation | GPUs=$NUM_GPUS | FreeDisk=${WORK_FREE_GB}GB ==="
 
 model_allowed() {
   local MK="$1"
@@ -193,7 +246,7 @@ maybe_clean_finished_model() {
   local MK="$1"
   [ "$AUTO_CLEAN_MODELS" = "1" ] || return 0
   local FREE_GB
-  FREE_GB=$(df -BG "$MODELS_DIR" | awk 'NR==2 {gsub("G","",$4); print int($4)}')
+  FREE_GB=$(free_gb_of "$MODELS_DIR")
   if [ "${FREE_GB:-500}" -ge 140 ]; then
     return 0
   fi
@@ -210,19 +263,16 @@ maybe_clean_finished_model() {
   rm -rf "$MODELS_DIR/$MK" || true
 }
 
-run_gpu_worker() {
+run_task_list_on_gpu() {
   local GPU_IDX="$1"
-  local N_T="${#ALL_TASKS[@]}"
-  local OFFSET="$GPU_IDX"
-  # On 2 GPUs, offset GPU 0 -> task 0 (27B) and GPU 1 -> task 2 (31B); on 4+ GPUs, 1 task per GPU
-  if [ "$NUM_GPUS" -eq 2 ]; then
-    OFFSET=$((GPU_IDX * 2))
-  fi
-
+  shift
+  local SUB_TASKS=("$@")
+  local N_T="${#SUB_TASKS[@]}"
   local STEP_I IDX
+
   for ((STEP_I=0; STEP_I<N_T; STEP_I++)); do
-    IDX=$(((STEP_I + OFFSET) % N_T))
-    IFS='|' read -r TKEY TSUITE TMODEL TBS TOUT <<< "${ALL_TASKS[$IDX]}"
+    IDX=$(((STEP_I + GPU_IDX) % N_T))
+    IFS='|' read -r TKEY TSUITE TMODEL TBS TOUT <<< "${SUB_TASKS[$IDX]}"
 
     if ! model_allowed "$TMODEL"; then
       continue
@@ -286,31 +336,47 @@ run_gpu_worker() {
     fi
 
     "$PY_BIN" "$REPO_DIR/analyze_cdmcr_formal.py" --results_dir "$ODIR" || true
-    maybe_clean_finished_model "$TMODEL"
     echo "[GPU $GPU_IDX] [COMPLETE] $TKEY"
   done
 }
 
-MAX_WORKERS="$NUM_GPUS"
-[ "$MAX_WORKERS" -gt 4 ] && MAX_WORKERS=4
+run_stage_parallel() {
+  local STAGE_NAME="$1"
+  shift
+  local STAGE_TASKS=("$@")
+  local MAX_W="$NUM_GPUS"
+  [ "$MAX_W" -gt "${#STAGE_TASKS[@]}" ] && MAX_W="${#STAGE_TASKS[@]}"
 
-PIDS=()
-for ((G=0; G<MAX_WORKERS; G++)); do
-  ( run_gpu_worker "$G" ) 2>&1 | tee -a "$REPO_DIR/logs/worker_gpu${G}.log" &
-  PIDS+=("$!")
-  sleep 2
-done
+  echo ">>> Starting Stage [$STAGE_NAME] across $MAX_W GPU worker(s)..."
+  local PIDS=()
+  local G
+  for ((G=0; G<MAX_W; G++)); do
+    ( run_task_list_on_gpu "$G" "${STAGE_TASKS[@]}" ) 2>&1 | tee -a "$REPO_DIR/logs/worker_gpu${G}.log" &
+    PIDS+=("$!")
+    sleep 2
+  done
 
-RC=0
-for P in "${PIDS[@]}"; do
-  wait "$P" || RC=$?
-done
+  local STAGE_RC=0
+  local P
+  for P in "${PIDS[@]}"; do
+    wait "$P" || STAGE_RC=$?
+  done
+  release_load_semaphore
+  if [ "$STAGE_RC" -ne 0 ]; then
+    echo "[FATAL] Stage [$STAGE_NAME] failed with exit code $STAGE_RC" >&2
+    exit "$STAGE_RC"
+  fi
+}
 
-release_load_semaphore
-
-if [ "$RC" -ne 0 ]; then
-  echo "[FATAL] One or more GPU workers exited with non-zero code $RC" >&2
-  exit "$RC"
+# If free disk < 140 GB (or <=2 GPUs), stage 27B first -> clean 27B if <140GB -> stage 31B so disk NEVER overflows!
+# If >= 3 GPUs AND >= 140 GB free disk, run all 4 tasks simultaneously across 4 GPUs!
+if [ "$NUM_GPUS" -ge 3 ] && [ "${WORK_FREE_GB:-0}" -ge 140 ]; then
+  run_stage_parallel "ALL_4_TASKS_27B_AND_31B" "${ALL_TASKS[@]}"
+else
+  run_stage_parallel "STAGE1_QWEN35_27B" "${ALL_TASKS[0]}" "${ALL_TASKS[1]}"
+  maybe_clean_finished_model "Qwen3.5-27B"
+  run_stage_parallel "STAGE2_GEMMA4_31B" "${ALL_TASKS[2]}" "${ALL_TASKS[3]}"
+  maybe_clean_finished_model "gemma-4-31B-it"
 fi
 
 echo "=== [4/4] Packaging 27B + 31B Results into cdmcr_a800_27b_31b_results.tar.gz ==="
